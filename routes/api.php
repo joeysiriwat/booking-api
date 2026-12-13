@@ -8,10 +8,14 @@ use Illuminate\Support\Facades\Route;
 
 /*
 |--------------------------------------------------------------------------
-| Public — login เท่านั้น
+| Public — login & SMS OTP 2FA เท่านั้น
 |--------------------------------------------------------------------------
 */
-Route::post('/login', [AuthController::class, 'login']);
+Route::middleware('throttle:30,1')->group(function () {
+    Route::post('/login',            [AuthController::class, 'login']);
+    Route::post('/login/otp/verify', [AuthController::class, 'verifyOtp']);
+    Route::post('/login/otp/resend', [AuthController::class, 'resendOtp']);
+});
 
 /*
 |--------------------------------------------------------------------------

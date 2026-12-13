@@ -95,9 +95,15 @@ export default function App() {
   const [loginForm,setLoginForm]= useState({email:"",password:""});
   const [loginErr, setLoginErr] = useState("");
   const [loginBusy,setLoginBusy]= useState(false);
+  const [otpChallenge,setOtpChallenge]= useState(null); // {challenge_token, ref_code, phone_masked, trusted_device_days}
+  const [otpCode,  setOtpCode]  = useState("");
+  const [trustDevice,setTrustDevice]= useState(false);
+  const [otpExpiresIn,setOtpExpiresIn]= useState(0);
+  const [otpResendIn,setOtpResendIn]= useState(0);
+  const [otpResending,setOtpResending]= useState(false);
   const [userModal,setUserModal]= useState(false);  // modal จัดการผู้ใช้
   const [users,    setUsers]    = useState([]);
-  const [userForm, setUserForm] = useState({name:"",email:"",password:"",role:"staff"});
+  const [userForm, setUserForm] = useState({name:"",email:"",phone:"",password:"",role:"staff"});
   const [editId,   setEditId]   = useState(null);   // null = โหมดสร้าง, มีค่า = โหมดแก้ไข
   const [userBusy, setUserBusy] = useState(false);
   const [userErr,  setUserErr]  = useState("");
@@ -118,6 +124,25 @@ export default function App() {
       .finally(()=> setAuthLoading(false));
   }, []);
 
+  // นับถอยหลังอายุ OTP และ cooldown ปุ่มขอรหัสใหม่
+  useEffect(() => {
+    if (!otpChallenge) return;
+    const t = setInterval(() => {
+      setOtpExpiresIn(s => (s > 0 ? s - 1 : 0));
+      setOtpResendIn(s => (s > 0 ? s - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [otpChallenge?.challenge_token]);
+
+  function resetOtpFlow() {
+    setOtpChallenge(null);
+    setOtpCode("");
+    setTrustDevice(false);
+    setOtpExpiresIn(0);
+    setOtpResendIn(0);
+    setLoginErr("");
+  }
+
   async function doLogin() {
     if (!loginForm.email || !loginForm.password) return;
     setLoginBusy(true); setLoginErr("");
@@ -128,14 +153,80 @@ export default function App() {
       });
       if (res.ok) {
         const data = await res.json();
-        setAuthUser(data.user);
-        setLoginForm({email:"",password:""});
+        if (data.otp_required) {
+          setOtpChallenge({
+            challenge_token: data.challenge_token,
+            ref_code: data.ref_code,
+            phone_masked: data.phone_masked,
+            trusted_device_days: data.trusted_device_days || 30,
+          });
+          setOtpCode("");
+          setOtpExpiresIn(data.expires_in || 300);
+          setOtpResendIn(data.resend_after || 60);
+        } else {
+          setAuthUser(data.user);
+          setLoginForm({email:"",password:""});
+          resetOtpFlow();
+        }
       } else {
         const err = await res.json().catch(()=>({}));
         setLoginErr(err.message || "เข้าสู่ระบบไม่สำเร็จ");
       }
     } catch(e){ setLoginErr("เชื่อมต่อไม่ได้: "+e.message); }
     finally { setLoginBusy(false); }
+  }
+
+  async function doVerifyOtp() {
+    if (!otpChallenge || otpCode.length !== 6) return;
+    setLoginBusy(true); setLoginErr("");
+    try {
+      const res = await apiFetch(`/api/login/otp/verify`, {
+        method:"POST",
+        body: JSON.stringify({
+          challenge_token: otpChallenge.challenge_token,
+          code: otpCode,
+          trust_device: trustDevice,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAuthUser(data.user);
+        setLoginForm({email:"",password:""});
+        resetOtpFlow();
+      } else {
+        const err = await res.json().catch(()=>({}));
+        setLoginErr(err.message || "รหัส OTP ไม่ถูกต้อง");
+      }
+    } catch(e){ setLoginErr("เชื่อมต่อไม่ได้: "+e.message); }
+    finally { setLoginBusy(false); }
+  }
+
+  async function doResendOtp() {
+    if (!otpChallenge || otpResendIn > 0 || otpResending) return;
+    setOtpResending(true); setLoginErr("");
+    try {
+      const res = await apiFetch(`/api/login/otp/resend`, {
+        method:"POST",
+        body: JSON.stringify({ challenge_token: otpChallenge.challenge_token }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setOtpChallenge({
+          challenge_token: data.challenge_token,
+          ref_code: data.ref_code,
+          phone_masked: data.phone_masked,
+          trusted_device_days: data.trusted_device_days || 30,
+        });
+        setOtpCode("");
+        setOtpExpiresIn(data.expires_in || 300);
+        setOtpResendIn(data.resend_after || 60);
+      } else {
+        const err = await res.json().catch(()=>({}));
+        if (err.retry_after) setOtpResendIn(err.retry_after);
+        setLoginErr(err.message || "ไม่สามารถส่งรหัส OTP ใหม่ได้");
+      }
+    } catch(e){ setLoginErr("เชื่อมต่อไม่ได้: "+e.message); }
+    finally { setOtpResending(false); }
   }
 
   async function doLogout() {
@@ -159,9 +250,13 @@ export default function App() {
     }
     setUserBusy(true); setUserErr("");
     try {
+      const payload = {
+        ...userForm,
+        phone: userForm.phone.trim() || null,
+      };
       const res = await apiFetch(`/api/users`, {
         method:"POST",
-        body: JSON.stringify(userForm),
+        body: JSON.stringify(payload),
       });
       if (res.ok) {
         const u = await res.json();
@@ -177,13 +272,13 @@ export default function App() {
 
   function startEdit(u) {
     setEditId(u.id);
-    setUserForm({name:u.name, email:u.email, password:"", role:u.role});
+    setUserForm({name:u.name, email:u.email, phone:u.phone||"", password:"", role:u.role});
     setUserErr("");
   }
 
   function resetUserForm() {
     setEditId(null);
-    setUserForm({name:"",email:"",password:"",role:"staff"});
+    setUserForm({name:"",email:"",phone:"",password:"",role:"staff"});
     setUserErr("");
   }
 
@@ -193,7 +288,12 @@ export default function App() {
     }
     setUserBusy(true); setUserErr("");
     try {
-      const body = {name:userForm.name, email:userForm.email, role:userForm.role};
+      const body = {
+        name: userForm.name,
+        email: userForm.email,
+        phone: userForm.phone.trim() || null,
+        role: userForm.role,
+      };
       if (userForm.password) body.password = userForm.password;  // เว้นว่าง = ไม่เปลี่ยนรหัส
       const res = await apiFetch(`/api/users/${editId}`, {
         method:"PUT",
@@ -503,39 +603,113 @@ export default function App() {
     );
   }
 
-  // ยังไม่ login → แสดงหน้า Login
+  // ยังไม่ login → แสดงหน้า Login (รองรับขั้นตอน SMS OTP 2FA)
   if (!authUser) {
+    const expMin = String(Math.floor(otpExpiresIn / 60)).padStart(2, "0");
+    const expSec = String(otpExpiresIn % 60).padStart(2, "0");
+
     return (
       <div style={{height:"100vh",display:"flex",alignItems:"center",justifyContent:"center",background:"#f0f0f0",fontFamily:"'Segoe UI',Arial,sans-serif"}}>
-        <div style={{background:"#fff",borderRadius:10,boxShadow:"0 4px 24px rgba(0,0,0,0.12)",width:340,padding:"32px 28px"}}>
-          <div style={{textAlign:"center",marginBottom:24}}>
-            <div style={{width:54,height:54,borderRadius:"50%",background:"#2E9A2E",display:"inline-flex",alignItems:"center",justifyContent:"center",fontSize:26,marginBottom:10}}>🏨</div>
+        <div style={{background:"#fff",borderRadius:10,boxShadow:"0 4px 24px rgba(0,0,0,0.12)",width:360,maxWidth:"92vw",padding:"32px 28px"}}>
+          <div style={{textAlign:"center",marginBottom:22}}>
+            <div style={{width:54,height:54,borderRadius:"50%",background:"#2E9A2E",display:"inline-flex",alignItems:"center",justifyContent:"center",fontSize:26,marginBottom:10}}>
+              {otpChallenge ? "🔐" : "🏨"}
+            </div>
             <div style={{fontSize:20,fontWeight:800,color:"#222"}}>StayEase</div>
-            <div style={{fontSize:12,color:"#999",marginTop:2}}>เข้าสู่ระบบเพื่อจัดการการจอง</div>
+            <div style={{fontSize:12,color:"#888",marginTop:2}}>
+              {otpChallenge ? "ยืนยันตัวตนด้วยรหัส OTP ทาง SMS" : "เข้าสู่ระบบเพื่อจัดการการจอง"}
+            </div>
           </div>
-          <div style={{marginBottom:14}}>
-            <div style={{fontSize:12,color:"#666",marginBottom:5,fontWeight:600}}>อีเมล</div>
-            <input type="email" value={loginForm.email}
-              onChange={e=>setLoginForm(p=>({...p,email:e.target.value}))}
-              onKeyDown={e=>e.key==="Enter"&&doLogin()}
-              placeholder="you@example.com"
-              style={{width:"100%",padding:"10px 12px",border:"1px solid #d0d0d0",borderRadius:6,fontSize:14,outline:"none",boxSizing:"border-box"}}/>
-          </div>
-          <div style={{marginBottom:loginErr?10:18}}>
-            <div style={{fontSize:12,color:"#666",marginBottom:5,fontWeight:600}}>รหัสผ่าน</div>
-            <input type="password" value={loginForm.password}
-              onChange={e=>setLoginForm(p=>({...p,password:e.target.value}))}
-              onKeyDown={e=>e.key==="Enter"&&doLogin()}
-              placeholder="••••••••"
-              style={{width:"100%",padding:"10px 12px",border:"1px solid #d0d0d0",borderRadius:6,fontSize:14,outline:"none",boxSizing:"border-box"}}/>
-          </div>
-          {loginErr && (
-            <div style={{background:"#fdecea",color:"#c0392b",fontSize:12,padding:"8px 12px",borderRadius:6,marginBottom:14}}>{loginErr}</div>
+
+          {!otpChallenge ? (
+            <>
+              <div style={{marginBottom:14}}>
+                <div style={{fontSize:12,color:"#666",marginBottom:5,fontWeight:600}}>อีเมล</div>
+                <input type="email" value={loginForm.email}
+                  onChange={e=>setLoginForm(p=>({...p,email:e.target.value}))}
+                  onKeyDown={e=>e.key==="Enter"&&doLogin()}
+                  placeholder="you@example.com"
+                  style={{width:"100%",padding:"10px 12px",border:"1px solid #d0d0d0",borderRadius:6,fontSize:14,outline:"none",boxSizing:"border-box"}}/>
+              </div>
+              <div style={{marginBottom:loginErr?10:18}}>
+                <div style={{fontSize:12,color:"#666",marginBottom:5,fontWeight:600}}>รหัสผ่าน</div>
+                <input type="password" value={loginForm.password}
+                  onChange={e=>setLoginForm(p=>({...p,password:e.target.value}))}
+                  onKeyDown={e=>e.key==="Enter"&&doLogin()}
+                  placeholder="••••••••"
+                  style={{width:"100%",padding:"10px 12px",border:"1px solid #d0d0d0",borderRadius:6,fontSize:14,outline:"none",boxSizing:"border-box"}}/>
+              </div>
+              {loginErr && (
+                <div style={{background:"#fdecea",color:"#c0392b",fontSize:12,padding:"8px 12px",borderRadius:6,marginBottom:14}}>{loginErr}</div>
+              )}
+              <button onClick={doLogin} disabled={loginBusy}
+                style={{width:"100%",padding:"11px",background:loginBusy?"#9bbf9b":"#2E9A2E",color:"#fff",border:"none",borderRadius:6,fontSize:15,fontWeight:700,cursor:loginBusy?"default":"pointer"}}>
+                {loginBusy ? "กำลังเข้าสู่ระบบ..." : "เข้าสู่ระบบ"}
+              </button>
+            </>
+          ) : (
+            <>
+              <div style={{background:"#f3faf3",border:"1px solid #c8e6c9",borderRadius:8,padding:"10px 12px",marginBottom:16,textAlign:"center"}}>
+                <div style={{fontSize:12,color:"#555"}}>
+                  ส่งรหัส OTP 6 หลักไปที่ <strong style={{color:"#222"}}>{otpChallenge.phone_masked}</strong>
+                </div>
+                <div style={{display:"flex",justifyContent:"center",alignItems:"center",gap:10,marginTop:6,fontSize:12}}>
+                  <span style={{background:"#2E9A2E",color:"#fff",padding:"2px 10px",borderRadius:12,fontWeight:700,letterSpacing:0.5}}>
+                    Ref: {otpChallenge.ref_code}
+                  </span>
+                  <span style={{color:otpExpiresIn>0?"#666":"#c0392b",fontWeight:600}}>
+                    {otpExpiresIn > 0 ? `หมดอายุใน ${expMin}:${expSec}` : "รหัสหมดอายุแล้ว"}
+                  </span>
+                </div>
+              </div>
+
+              <div style={{marginBottom:12}}>
+                <div style={{fontSize:12,color:"#666",marginBottom:5,fontWeight:600}}>รหัส OTP 6 หลัก</div>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  autoFocus
+                  value={otpCode}
+                  onChange={e=>setOtpCode(e.target.value.replace(/\D/g,"").slice(0,6))}
+                  onKeyDown={e=>e.key==="Enter"&&doVerifyOtp()}
+                  placeholder="000000"
+                  style={{width:"100%",padding:"11px 12px",border:"1px solid #d0d0d0",borderRadius:6,fontSize:22,fontWeight:700,letterSpacing:8,textAlign:"center",fontFamily:"monospace",outline:"none",boxSizing:"border-box"}}
+                />
+              </div>
+
+              <label style={{display:"flex",alignItems:"center",gap:8,fontSize:12,color:"#444",marginBottom:loginErr?10:16,cursor:"pointer",userSelect:"none"}}>
+                <input
+                  type="checkbox"
+                  checked={trustDevice}
+                  onChange={e=>setTrustDevice(e.target.checked)}
+                  style={{accentColor:"#2E9A2E",width:15,height:15,cursor:"pointer"}}
+                />
+                <span>จำอุปกรณ์นี้ไว้ {otpChallenge.trusted_device_days || 30} วัน (ไม่ต้องรับ OTP ซ้ำ)</span>
+              </label>
+
+              {loginErr && (
+                <div style={{background:"#fdecea",color:"#c0392b",fontSize:12,padding:"8px 12px",borderRadius:6,marginBottom:14}}>{loginErr}</div>
+              )}
+
+              <button onClick={doVerifyOtp} disabled={loginBusy || otpCode.length !== 6 || otpExpiresIn === 0}
+                style={{width:"100%",padding:"11px",background:(loginBusy || otpCode.length !== 6 || otpExpiresIn === 0)?"#9bbf9b":"#2E9A2E",color:"#fff",border:"none",borderRadius:6,fontSize:15,fontWeight:700,cursor:(loginBusy || otpCode.length !== 6 || otpExpiresIn === 0)?"default":"pointer"}}>
+                {loginBusy ? "กำลังตรวจสอบ..." : "ยืนยันรหัส OTP"}
+              </button>
+
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:14,fontSize:12}}>
+                <button onClick={resetOtpFlow} disabled={loginBusy}
+                  style={{background:"none",border:"none",color:"#666",cursor:"pointer",padding:0,fontSize:12}}>
+                  ← กลับหน้าเข้าสู่ระบบ
+                </button>
+                <button onClick={doResendOtp} disabled={otpResendIn > 0 || otpResending || loginBusy}
+                  style={{background:"none",border:"none",color:(otpResendIn > 0 || otpResending)?"#aaa":"#2E9A2E",cursor:(otpResendIn > 0 || otpResending)?"default":"pointer",padding:0,fontSize:12,fontWeight:700}}>
+                  {otpResending ? "กำลังส่ง..." : (otpResendIn > 0 ? `ขอรหัสใหม่ (${otpResendIn} วิ)` : "ขอรหัส OTP ใหม่")}
+                </button>
+              </div>
+            </>
           )}
-          <button onClick={doLogin} disabled={loginBusy}
-            style={{width:"100%",padding:"11px",background:loginBusy?"#9bbf9b":"#2E9A2E",color:"#fff",border:"none",borderRadius:6,fontSize:15,fontWeight:700,cursor:loginBusy?"default":"pointer"}}>
-            {loginBusy ? "กำลังเข้าสู่ระบบ..." : "เข้าสู่ระบบ"}
-          </button>
         </div>
       </div>
     );
@@ -1190,7 +1364,7 @@ export default function App() {
       {/* ══ MODAL: USER MANAGEMENT (admin) ════════════════════════ */}
       {userModal && (
         <div style={OV} onClick={()=>setUserModal(false)}>
-          <div style={{background:"#fff",borderRadius:8,width:"90vw",maxWidth:680,maxHeight:"88vh",overflowY:"auto",boxShadow:"0 8px 40px rgba(0,0,0,0.22)",display:"flex",flexDirection:"column"}} onClick={e=>e.stopPropagation()}>
+          <div style={{background:"#fff",borderRadius:8,width:"92vw",maxWidth:760,maxHeight:"88vh",overflowY:"auto",boxShadow:"0 8px 40px rgba(0,0,0,0.22)",display:"flex",flexDirection:"column"}} onClick={e=>e.stopPropagation()}>
             {/* Header */}
             <div style={{padding:"16px 22px",borderBottom:"1px solid #e8e8e8",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
               <div style={{fontWeight:700,fontSize:17}}>👥 จัดการผู้ใช้</div>
@@ -1208,13 +1382,15 @@ export default function App() {
                     style={{padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none"}}/>
                   <input value={userForm.email} onChange={e=>setUserForm(p=>({...p,email:e.target.value}))} placeholder="อีเมล" type="email"
                     style={{padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none"}}/>
-                  <input value={userForm.password} onChange={e=>setUserForm(p=>({...p,password:e.target.value}))} placeholder={editId?"รหัสใหม่ (เว้นว่าง = ไม่เปลี่ยน)":"รหัสผ่าน (≥8 ตัว)"} type="password"
+                  <input value={userForm.phone} onChange={e=>setUserForm(p=>({...p,phone:e.target.value}))} placeholder="เบอร์มือถือรับ OTP (เช่น 0812345678)" type="tel"
                     style={{padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none"}}/>
                   <select value={userForm.role} onChange={e=>setUserForm(p=>({...p,role:e.target.value}))}
                     style={{padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none",background:"#fff"}}>
                     <option value="staff">Staff</option>
                     <option value="admin">Admin</option>
                   </select>
+                  <input value={userForm.password} onChange={e=>setUserForm(p=>({...p,password:e.target.value}))} placeholder={editId?"รหัสใหม่ (เว้นว่าง = ไม่เปลี่ยน)":"รหัสผ่าน (≥8 ตัว)"} type="password"
+                    style={{gridColumn:"1 / -1",padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none"}}/>
                 </div>
                 {userErr && <div style={{color:"#c0392b",fontSize:12,marginBottom:8,whiteSpace:"pre-line"}}>{userErr}</div>}
                 <div style={{display:"flex",gap:8}}>
@@ -1235,7 +1411,7 @@ export default function App() {
               <table style={{width:"100%",borderCollapse:"collapse"}}>
                 <thead>
                   <tr style={{borderBottom:"2px solid #eee"}}>
-                    {["ชื่อ","อีเมล","Role",""].map((h,i)=>(
+                    {["ชื่อ","อีเมล","เบอร์มือถือ","Role",""].map((h,i)=>(
                       <th key={i} style={{textAlign:"left",padding:"8px 6px",fontSize:11,color:"#999",fontWeight:600}}>{h}</th>
                     ))}
                   </tr>
@@ -1245,6 +1421,16 @@ export default function App() {
                     <tr key={u.id} style={{borderBottom:"1px solid #f0f0f0"}}>
                       <td style={{padding:"10px 6px",fontSize:13,fontWeight:600}}>{u.name}{u.id===authUser.id&&<span style={{color:"#999",fontWeight:400}}> (คุณ)</span>}</td>
                       <td style={{padding:"10px 6px",fontSize:13,color:"#666"}}>{u.email}</td>
+                      <td style={{padding:"10px 6px",fontSize:13,color:u.phone?"#333":"#bbb",whiteSpace:"nowrap"}}>
+                        {u.phone ? (
+                          <>
+                            <span>{u.phone}</span>
+                            {u.phone_verified_at && (
+                              <span title="ยืนยันเบอร์ผ่าน OTP แล้ว" style={{marginLeft:6,background:"#e8f5e9",color:"#2E9A2E",padding:"1px 6px",borderRadius:8,fontSize:10,fontWeight:700}}>✓</span>
+                            )}
+                          </>
+                        ) : "—"}
+                      </td>
                       <td style={{padding:"10px 6px"}}>
                         <span style={{background:u.role==="admin"?"#e8f5e9":"#f0f0f0",color:u.role==="admin"?"#2E9A2E":"#777",padding:"2px 10px",borderRadius:10,fontSize:11,fontWeight:600}}>
                           {u.role==="admin"?"👑 Admin":"Staff"}
