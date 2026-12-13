@@ -1,10 +1,51 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 
 // ─── Config ───────────────────────────────────────────────────────────────────
-const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
+const API = import.meta.env.VITE_API_URL || "";
+
+// ─── Auth / API helper (Sanctum SPA cookie-based) ──────────────────────────────
+function getCookie(name) {
+  const m = document.cookie.match(new RegExp("(^|;\\s*)" + name + "=([^;]*)"));
+  return m ? decodeURIComponent(m[2]) : null;
+}
+
+let _csrfReady = false;
+async function ensureCsrf() {
+  if (_csrfReady) return;
+  await fetch(`${API}/sanctum/csrf-cookie`, { credentials: "include" });
+  _csrfReady = true;
+}
+
+// global handler ที่จะถูกเรียกเมื่อเจอ 401 (ตั้งใน App)
+let _onUnauthorized = () => {};
+function setUnauthorizedHandler(fn) { _onUnauthorized = fn; }
+
+// wrapper รอบ fetch: แนบ credentials + CSRF token + จัดการ 401 อัตโนมัติ
+async function apiFetch(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    await ensureCsrf();
+  }
+  const headers = {
+    Accept: "application/json",
+    ...(options.body ? { "Content-Type": "application/json" } : {}),
+    ...(options.headers || {}),
+  };
+  const xsrf = getCookie("XSRF-TOKEN");
+  if (xsrf) headers["X-XSRF-TOKEN"] = xsrf;
+
+  const res = await fetch(`${API}${path}`, {
+    ...options,
+    headers,
+    credentials: "include",
+  });
+
+  if (res.status === 401) _onUnauthorized();
+  return res;
+}
 
 // ─── Constants ────────────────────────────────────────────────────────────────
-const SW=155, CW=44, RH=44, HDR=48, SK=14, BAR_H=32, BAR_T=6;
+const SW=110, CW=44, RH=44, HDR=48, SK=14, BAR_H=32, BAR_T=6;
 const EPOCH = new Date(2017,0,1); EPOCH.setHours(0,0,0,0);
 const END   = new Date(2032,0,1); END.setHours(0,0,0,0);
 const TOTAL_DAYS = Math.ceil((END-EPOCH)/86400000);
@@ -45,6 +86,21 @@ export default function App() {
   const [form,     setForm]     = useState({});
   const [view,     setView]     = useState("calendar");
   const [saving,   setSaving]   = useState(false);
+  const [hoverCell,setHoverCell]= useState(null);
+  const [datePickerOpen,setDatePickerOpen]=useState(false);
+  const [pickerDate,setPickerDate]= useState(today);   // วันที่เลือกใน picker
+  const [pickerYM,  setPickerYM]  = useState({y:today.getFullYear(),m:today.getMonth()}); // เดือนกำลังดู
+  const [authUser, setAuthUser] = useState(null);   // user ที่ login อยู่
+  const [authLoading,setAuthLoading]=useState(true); // กำลังเช็ค session
+  const [loginForm,setLoginForm]= useState({email:"",password:""});
+  const [loginErr, setLoginErr] = useState("");
+  const [loginBusy,setLoginBusy]= useState(false);
+  const [userModal,setUserModal]= useState(false);  // modal จัดการผู้ใช้
+  const [users,    setUsers]    = useState([]);
+  const [userForm, setUserForm] = useState({name:"",email:"",password:"",role:"staff"});
+  const [editId,   setEditId]   = useState(null);   // null = โหมดสร้าง, มีค่า = โหมดแก้ไข
+  const [userBusy, setUserBusy] = useState(false);
+  const [userErr,  setUserErr]  = useState("");
 
   const calRef       = useRef(null);
   const fetchedMths  = useRef(new Set());
@@ -52,17 +108,134 @@ export default function App() {
 
   const todayStr = ymd(today);
 
+  // ─── Auth: เช็ค session ตอนเปิดแอป + ตั้ง 401 handler ──────────────────────
+  useEffect(() => {
+    setUnauthorizedHandler(() => setAuthUser(null));
+    apiFetch(`/api/me`)
+      .then(r => r.ok ? r.json() : null)
+      .then(data => { if (data?.user) setAuthUser(data.user); })
+      .catch(()=>{})
+      .finally(()=> setAuthLoading(false));
+  }, []);
+
+  async function doLogin() {
+    if (!loginForm.email || !loginForm.password) return;
+    setLoginBusy(true); setLoginErr("");
+    try {
+      const res = await apiFetch(`/api/login`, {
+        method:"POST",
+        body: JSON.stringify(loginForm),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setAuthUser(data.user);
+        setLoginForm({email:"",password:""});
+      } else {
+        const err = await res.json().catch(()=>({}));
+        setLoginErr(err.message || "เข้าสู่ระบบไม่สำเร็จ");
+      }
+    } catch(e){ setLoginErr("เชื่อมต่อไม่ได้: "+e.message); }
+    finally { setLoginBusy(false); }
+  }
+
+  async function doLogout() {
+    try { await apiFetch(`/api/logout`, {method:"POST"}); } catch(e){}
+    setAuthUser(null);
+  }
+
+  // ─── User management (admin) ──────────────────────────────────────────────
+  async function openUserModal() {
+    setUserModal(true);
+    setUserErr("");
+    try {
+      const res = await apiFetch(`/api/users`);
+      if (res.ok) setUsers(await res.json());
+    } catch(e){ setUserErr("โหลดรายชื่อไม่สำเร็จ"); }
+  }
+
+  async function createUser() {
+    if (!userForm.name||!userForm.email||!userForm.password) {
+      setUserErr("กรอกข้อมูลให้ครบ"); return;
+    }
+    setUserBusy(true); setUserErr("");
+    try {
+      const res = await apiFetch(`/api/users`, {
+        method:"POST",
+        body: JSON.stringify(userForm),
+      });
+      if (res.ok) {
+        const u = await res.json();
+        setUsers(p=>[...p,u]);
+        resetUserForm();
+      } else {
+        const err = await res.json().catch(()=>({}));
+        setUserErr(err.message || (err.errors ? Object.values(err.errors).flat().join("\n") : "สร้างไม่สำเร็จ"));
+      }
+    } catch(e){ setUserErr("เชื่อมต่อไม่ได้"); }
+    finally { setUserBusy(false); }
+  }
+
+  function startEdit(u) {
+    setEditId(u.id);
+    setUserForm({name:u.name, email:u.email, password:"", role:u.role});
+    setUserErr("");
+  }
+
+  function resetUserForm() {
+    setEditId(null);
+    setUserForm({name:"",email:"",password:"",role:"staff"});
+    setUserErr("");
+  }
+
+  async function updateUser() {
+    if (!userForm.name||!userForm.email) {
+      setUserErr("กรอกชื่อและอีเมลให้ครบ"); return;
+    }
+    setUserBusy(true); setUserErr("");
+    try {
+      const body = {name:userForm.name, email:userForm.email, role:userForm.role};
+      if (userForm.password) body.password = userForm.password;  // เว้นว่าง = ไม่เปลี่ยนรหัส
+      const res = await apiFetch(`/api/users/${editId}`, {
+        method:"PUT",
+        body: JSON.stringify(body),
+      });
+      if (res.ok) {
+        const u = await res.json();
+        setUsers(p=>p.map(x=>x.id===u.id?u:x));
+        resetUserForm();
+      } else {
+        const err = await res.json().catch(()=>({}));
+        setUserErr(err.message || (err.errors ? Object.values(err.errors).flat().join("\n") : "บันทึกไม่สำเร็จ"));
+      }
+    } catch(e){ setUserErr("เชื่อมต่อไม่ได้"); }
+    finally { setUserBusy(false); }
+  }
+
+  async function deleteUser(id, name) {
+    if (!confirm(`ลบผู้ใช้ "${name}"?`)) return;
+    try {
+      const res = await apiFetch(`/api/users/${id}`, {method:"DELETE"});
+      if (res.ok) {
+        setUsers(p=>p.filter(u=>u.id!==id));
+      } else {
+        const err = await res.json().catch(()=>({}));
+        alert(err.message || "ลบไม่สำเร็จ");
+      }
+    } catch(e){ alert("เชื่อมต่อไม่ได้"); }
+  }
+
   // ─── Fetch Rooms ──────────────────────────────────────────────────────────
   useEffect(() => {
-    fetch(`${API}/api/rooms`).then(r=>r.json()).then(setRooms).catch(console.error);
-  }, []);
+    if (!authUser) return;
+    apiFetch(`/api/rooms`).then(r=>r.json()).then(setRooms).catch(console.error);
+  }, [authUser?.id]);
 
   // ─── Fetch Bookings (lazy per month) ──────────────────────────────────────
   const fetchMonth = useCallback((y, m) => {
     const key = `${y}-${String(m+1).padStart(2,"0")}`;
     if (fetchedMths.current.has(key)) return;
     fetchedMths.current.add(key);
-    fetch(`${API}/api/bookings?month=${key}`)
+    apiFetch(`/api/bookings?month=${key}`)
       .then(r => r.json())
       .then(data => {
         const norm = data.map(b => ({
@@ -70,11 +243,16 @@ export default function App() {
           roomId:    b.room_id,
           guestName: b.guest?.name || "Unknown",
           phone:     b.guest?.phone || "",
-          checkIn:   b.check_in,
-          checkOut:  b.check_out,
+          email:     b.guest?.email || "",
+          checkIn:   b.check_in?.substring(0,10),   // ensure YYYY-MM-DD
+          checkOut:  b.check_out?.substring(0,10),  // ensure YYYY-MM-DD
           guests:    b.num_guests,
           total:     b.total_amount,
-          status:    b.status === "checked_in" ? "confirmed" : b.status,
+          depositAmount: b.deposit_amount,
+          notes:     b.notes || "",
+          status:    b.status === "checked_in"  ? "confirmed"
+                   : b.status === "checked_out" ? "checkedout"
+                   : b.status,
         }));
         setBookings(prev => {
           const seen = new Set(prev.map(b=>b.id));
@@ -84,21 +262,27 @@ export default function App() {
       .catch(()=>{ fetchedMths.current.delete(key); }); // retry on error
   }, []);
 
-  // Initial fetch: today ±2 months
+  // Initial fetch: today ±2 months — รอ login ก่อน
   useEffect(() => {
+    if (!authUser) return;
     for (let i=-2; i<=2; i++) {
       let m=today.getMonth()+i, y=today.getFullYear();
       while(m<0){m+=12;y--;} while(m>11){m-=12;y++;}
       fetchMonth(y,m);
     }
-  }, []);
+  }, [authUser?.id]);
 
-  // Scroll to today on mount
+  // Scroll to today — รอ authUser พร้อม + calendar render เสร็จ
   useEffect(() => {
-    if (!calRef.current) return;
-    const todayDI = di(todayStr);
-    calRef.current.scrollLeft = Math.max(0, todayDI*CW - (window.innerWidth-SW)/2);
-  }, []);
+    if (!authUser) return;
+    const t = setTimeout(() => {
+      if (calRef.current) {
+        const todayDI = di(todayStr);
+        calRef.current.scrollLeft = Math.max(0, todayDI*CW);
+      }
+    }, 0);
+    return () => clearTimeout(t);
+  }, [authUser?.id]);
 
   // Jump to month when nav button / month tab clicked
   useEffect(() => {
@@ -149,8 +333,24 @@ export default function App() {
     fromNav.current = true;
     setYear(today.getFullYear()); setMonth(today.getMonth());
     if (calRef.current) {
-      calRef.current.scrollLeft = Math.max(0, di(todayStr)*CW - (window.innerWidth-SW)/2);
+      calRef.current.scrollLeft = Math.max(0, di(todayStr)*CW);
     }
+  }
+
+  function openDatePicker() {
+    setPickerDate(today);
+    setPickerYM({y:today.getFullYear(),m:today.getMonth()});
+    setDatePickerOpen(true);
+  }
+  function jumpToDate(d) {
+    fromNav.current = true;
+    setYear(d.getFullYear()); setMonth(d.getMonth());
+    setDatePickerOpen(false);
+    setTimeout(()=>{
+      if (calRef.current) {
+        calRef.current.scrollLeft = Math.max(0, di(ymd(d))*CW);
+      }
+    }, 0);
   }
   function jumpToMonth(m) {
     fromNav.current = true;
@@ -188,9 +388,8 @@ export default function App() {
     if (!form.guestName||!form.checkIn||!form.checkOut) return;
     setSaving(true);
     try {
-      const res = await fetch(`${API}/api/bookings`, {
+      const res = await apiFetch(`/api/bookings`, {
         method:"POST",
-        headers:{"Content-Type":"application/json","Accept":"application/json"},
         body:JSON.stringify({
           room_id:parseInt(form.roomId), check_in:form.checkIn, check_out:form.checkOut,
           num_guests:parseInt(form.guests)||1,
@@ -213,32 +412,76 @@ export default function App() {
   }
 
   async function deleteBooking(id) {
-    await fetch(`${API}/api/bookings/${id}`,{method:"DELETE"});
+    await apiFetch(`/api/bookings/${id}`,{method:"DELETE"});
     setBookings(p=>p.filter(b=>b.id!==id));
     setSelected(null);
   }
 
-  async function updateStatus(id,status) {
-    await fetch(`${API}/api/bookings/${id}/status`,{
-      method:"PATCH",
-      headers:{"Content-Type":"application/json","Accept":"application/json"},
-      body:JSON.stringify({status}),
-    });
+  async function updateStatus(id, status) {
+    // อัปเดต local state ทันที
     setBookings(p=>p.map(b=>b.id===id?{...b,status}:b));
     setSelected(p=>p?{...p,status}:p);
+    // map frontend status → backend status
+    const apiStatus = status === "checkedout" ? "checked_out" : status;
+    // บันทึกลง API
+    try {
+      await apiFetch(`/api/bookings/${id}/status`,{
+        method:"PATCH",
+        body:JSON.stringify({status: apiStatus}),
+      });
+    } catch(e){ console.error("Failed to update status", e); }
   }
 
   async function saveSelected() {
     if (!selected) return;
+    setSaving(true);
+    const apiStatus = selected.status === "checkedout" ? "checked_out" : selected.status;
     try {
-      await fetch(`${API}/api/bookings/${selected.id}/status`,{
-        method:"PATCH",
-        headers:{"Content-Type":"application/json","Accept":"application/json"},
-        body:JSON.stringify({status: selected.status}),
+      const res = await apiFetch(`/api/bookings/${selected.id}`, {
+        method:"PUT",
+        body:JSON.stringify({
+          room_id:        parseInt(selected.roomId),
+          check_in:       selected.checkIn,
+          check_out:      selected.checkOut,
+          num_guests:     parseInt(selected.guests)||1,
+          total_amount:   parseFloat(selected.total)||0,
+          deposit_amount: parseFloat(selected.depositAmount)||0,
+          status:         apiStatus,
+          notes:          selected.notes||null,
+          guest: {
+            name:  selected.guestName,
+            phone: selected.phone||null,
+            email: selected.email||null,
+          },
+        }),
       });
-      setBookings(p=>p.map(b=>b.id===selected.id?{...b,...selected}:b));
-      setSelected(null);
-    } catch(e){ alert("Save failed"); }
+      if (res.ok) {
+        const u = await res.json();
+        const norm = {
+          id:        u.id,
+          roomId:    u.room_id,
+          guestName: u.guest?.name || selected.guestName,
+          phone:     u.guest?.phone || selected.phone || "",
+          email:     u.guest?.email || selected.email || "",
+          checkIn:   u.check_in?.substring(0,10),
+          checkOut:  u.check_out?.substring(0,10),
+          guests:    u.num_guests,
+          total:     u.total_amount,
+          depositAmount: u.deposit_amount,
+          notes:     u.notes || "",
+          status:    u.status === "checked_in"  ? "confirmed"
+                   : u.status === "checked_out" ? "checkedout"
+                   : u.status,
+        };
+        setBookings(p=>p.map(b=>b.id===norm.id?norm:b));
+        setSelected(null);
+      } else {
+        const err = await res.json().catch(()=>({}));
+        const msg = err.message || (err.errors ? Object.values(err.errors).flat().join("\n") : res.statusText);
+        alert(`Save failed:\n${msg}`);
+      }
+    } catch(e){ alert("Connection error: "+e.message); }
+    finally { setSaving(false); }
   }
 
   // ─── Visible day range ────────────────────────────────────────────────────
@@ -250,6 +493,55 @@ export default function App() {
   const rangeLabel = `${MONTH_SHORT[month]} ${year}`;
 
   // ─── Render ───────────────────────────────────────────────────────────────
+
+  // กำลังเช็ค session
+  if (authLoading) {
+    return (
+      <div style={{height:"100vh",display:"flex",alignItems:"center",justifyContent:"center",fontFamily:"'Segoe UI',Arial,sans-serif",color:"#888",fontSize:14}}>
+        กำลังโหลด...
+      </div>
+    );
+  }
+
+  // ยังไม่ login → แสดงหน้า Login
+  if (!authUser) {
+    return (
+      <div style={{height:"100vh",display:"flex",alignItems:"center",justifyContent:"center",background:"#f0f0f0",fontFamily:"'Segoe UI',Arial,sans-serif"}}>
+        <div style={{background:"#fff",borderRadius:10,boxShadow:"0 4px 24px rgba(0,0,0,0.12)",width:340,padding:"32px 28px"}}>
+          <div style={{textAlign:"center",marginBottom:24}}>
+            <div style={{width:54,height:54,borderRadius:"50%",background:"#2E9A2E",display:"inline-flex",alignItems:"center",justifyContent:"center",fontSize:26,marginBottom:10}}>🏨</div>
+            <div style={{fontSize:20,fontWeight:800,color:"#222"}}>StayEase</div>
+            <div style={{fontSize:12,color:"#999",marginTop:2}}>เข้าสู่ระบบเพื่อจัดการการจอง</div>
+          </div>
+          <div style={{marginBottom:14}}>
+            <div style={{fontSize:12,color:"#666",marginBottom:5,fontWeight:600}}>อีเมล</div>
+            <input type="email" value={loginForm.email}
+              onChange={e=>setLoginForm(p=>({...p,email:e.target.value}))}
+              onKeyDown={e=>e.key==="Enter"&&doLogin()}
+              placeholder="you@example.com"
+              style={{width:"100%",padding:"10px 12px",border:"1px solid #d0d0d0",borderRadius:6,fontSize:14,outline:"none",boxSizing:"border-box"}}/>
+          </div>
+          <div style={{marginBottom:loginErr?10:18}}>
+            <div style={{fontSize:12,color:"#666",marginBottom:5,fontWeight:600}}>รหัสผ่าน</div>
+            <input type="password" value={loginForm.password}
+              onChange={e=>setLoginForm(p=>({...p,password:e.target.value}))}
+              onKeyDown={e=>e.key==="Enter"&&doLogin()}
+              placeholder="••••••••"
+              style={{width:"100%",padding:"10px 12px",border:"1px solid #d0d0d0",borderRadius:6,fontSize:14,outline:"none",boxSizing:"border-box"}}/>
+          </div>
+          {loginErr && (
+            <div style={{background:"#fdecea",color:"#c0392b",fontSize:12,padding:"8px 12px",borderRadius:6,marginBottom:14}}>{loginErr}</div>
+          )}
+          <button onClick={doLogin} disabled={loginBusy}
+            style={{width:"100%",padding:"11px",background:loginBusy?"#9bbf9b":"#2E9A2E",color:"#fff",border:"none",borderRadius:6,fontSize:15,fontWeight:700,cursor:loginBusy?"default":"pointer"}}>
+            {loginBusy ? "กำลังเข้าสู่ระบบ..." : "เข้าสู่ระบบ"}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // login แล้ว → แสดงแอปปกติ
   return (
     <div style={{fontFamily:"'Segoe UI',Arial,sans-serif",height:"100vh",display:"flex",flexDirection:"column",background:"#f0f0f0",overflow:"hidden"}}>
 
@@ -260,8 +552,14 @@ export default function App() {
         ))}
         <div style={{flex:1}}/>
         <a href="/rooms" style={{color:"#c8e6c9",fontSize:12,marginRight:12,textDecoration:"none"}}>🛏 จัดการห้อง</a>
-        <span style={{color:"#c8e6c9",fontSize:12,marginRight:8}}>Premium</span>
-        <div style={{width:30,height:30,borderRadius:"50%",background:"rgba(0,0,0,0.2)",display:"flex",alignItems:"center",justifyContent:"center",color:"#fff",fontSize:13,fontWeight:700}}>J</div>
+        {authUser.role==="admin" && (
+          <button onClick={openUserModal} style={{color:"#c8e6c9",fontSize:12,marginRight:12,background:"none",border:"none",cursor:"pointer"}}>👥 ผู้ใช้</button>
+        )}
+        <span style={{color:"#fff",fontSize:12,marginRight:8}}>{authUser.name}{authUser.role==="admin"?" 👑":""}</span>
+        <div title={authUser.email} style={{width:30,height:30,borderRadius:"50%",background:"rgba(0,0,0,0.2)",display:"flex",alignItems:"center",justifyContent:"center",color:"#fff",fontSize:13,fontWeight:700,marginRight:6}}>
+          {(authUser.name||"?").charAt(0).toUpperCase()}
+        </div>
+        <button onClick={doLogout} title="ออกจากระบบ" style={{height:30,padding:"0 12px",border:"none",background:"rgba(255,255,255,0.15)",borderRadius:4,cursor:"pointer",color:"#fff",fontSize:12,fontWeight:600}}>ออก</button>
       </div>
 
       {/* ══ NAV BAR ═══════════════════════════════════════════════ */}
@@ -269,7 +567,8 @@ export default function App() {
         <button onClick={prevMonth} style={NB}>‹</button>
         <span style={{fontSize:13,fontWeight:700,minWidth:100}}>{rangeLabel}</span>
         <button onClick={nextMonth} style={NB}>›</button>
-        <button onClick={goToday} style={{padding:"3px 12px",borderRadius:4,border:"1px solid #bbb",background:"#fff",cursor:"pointer",fontSize:13,fontWeight:600}}>today</button>
+        <button onClick={openDatePicker} title="เลือกวันที่"
+          style={{padding:"3px 10px",borderRadius:4,border:"1px solid #bbb",background:"#fff",cursor:"pointer",fontSize:15}}>📆</button>
         <div style={{width:1,height:20,background:"#ddd",margin:"0 2px"}}/>
         {MONTH_SHORT.map((m,i)=>(
           <button key={m} onClick={()=>jumpToMonth(i)} style={{padding:"3px 9px",border:"none",borderRadius:3,cursor:"pointer",fontSize:13,fontWeight:month===i?700:400,background:month===i?"#2E9A2E":"transparent",color:month===i?"#fff":"#444"}}>{m}</button>
@@ -278,13 +577,11 @@ export default function App() {
         {[["calendar","📅"],["list","📋"],["dashboard","📊"]].map(([v,l])=>(
           <button key={v} onClick={()=>setView(v)} style={{padding:"4px 10px",border:"none",borderRadius:4,cursor:"pointer",background:view===v?"#e8f5e9":"transparent",color:view===v?"#2E9A2E":"#666",fontSize:12,fontWeight:600}}>{l}</button>
         ))}
-        <button onClick={()=>{setForm({roomId:rooms[0]?.id||1,checkIn:todayStr,checkOut:ymd(addDays(today,1)),guestName:"",phone:"",guests:1,status:"confirmed"});setAddModal(true);}}
-          style={{background:"#2E9A2E",color:"#fff",border:"none",borderRadius:4,padding:"5px 14px",cursor:"pointer",fontSize:13,fontWeight:700}}>+ Booking</button>
       </div>
 
       {/* ══ CALENDAR (Virtual Scroll) ════════════════════════════ */}
       {view==="calendar" && (
-        <div style={{flex:1,display:"flex",overflow:"hidden"}}>
+        <div style={{flex:"0 1 auto",display:"flex",overflow:"hidden",height:HDR+rooms.length*RH,maxHeight:"100%"}}>
 
           {/* ── SIDEBAR (fixed left) ── */}
           <div style={{width:SW,flexShrink:0,display:"flex",flexDirection:"column",zIndex:20,boxShadow:"2px 0 4px rgba(0,0,0,0.08)"}}>
@@ -298,7 +595,7 @@ export default function App() {
                 <div key={room.id} style={{
                   height:RH,background:ri%2===0?"#fff":"#fafafa",
                   borderRight:"2px solid #e0e0e0",borderBottom:"1px solid #ececec",
-                  padding:"0 8px 0 10px",display:"flex",alignItems:"center",justifyContent:"space-between",
+                  padding:"0 10px",display:"flex",alignItems:"center",
                   boxSizing:"border-box",
                 }}>
                   <div>
@@ -307,10 +604,6 @@ export default function App() {
                       <span style={{fontSize:12,color:"#999"}}>🛏</span>
                       <span style={{fontSize:11,color:"#999"}}>👤 {room.capacity}</span>
                     </div>
-                  </div>
-                  <div style={{display:"flex",gap:3}}>
-                    <span style={{fontSize:13,color:"#ccc",cursor:"pointer"}}>⊗</span>
-                    <span style={{fontSize:13,color:"#ccc",cursor:"pointer"}}>☻</span>
                   </div>
                 </div>
               ))}
@@ -322,6 +615,18 @@ export default function App() {
             ref={calRef}
             style={{flex:1,overflow:"auto",position:"relative",cursor:"default"}}
             onScroll={onScroll}
+            onMouseMove={e=>{
+              if (!calRef.current) return;
+              const rect = calRef.current.getBoundingClientRect();
+              const x = e.clientX - rect.left + calRef.current.scrollLeft;
+              const y2 = e.clientY - rect.top + calRef.current.scrollTop;
+              if (y2 < HDR) { setHoverCell(null); return; }
+              const dayI  = Math.floor(x/CW);
+              const roomI = Math.floor((y2-HDR)/RH);
+              if (dayI < 0 || roomI < 0 || roomI >= rooms.length) { setHoverCell(null); return; }
+              setHoverCell(prev => prev?.dayI===dayI && prev?.roomI===roomI ? prev : {dayI, roomI});
+            }}
+            onMouseLeave={()=>setHoverCell(null)}
             onClick={e=>{
               if (!calRef.current) return;
               const rect = calRef.current.getBoundingClientRect();
@@ -409,6 +714,32 @@ export default function App() {
                   }}/>
                 );
               })()}
+
+              {/* ── HOVER HIGHLIGHT ── */}
+              {hoverCell && hoverCell.roomI >= 0 && hoverCell.roomI < rooms.length && (<>
+                {/* แนวตั้ง */}
+                <div style={{position:"absolute",left:hoverCell.dayI*CW,top:HDR,width:CW,height:rooms.length*RH,background:"rgba(46,154,46,0.10)",pointerEvents:"none",zIndex:6}}/>
+                {/* แนวนอน */}
+                <div style={{position:"absolute",left:0,top:HDR+hoverCell.roomI*RH,width:TOTAL_DAYS*CW,height:RH,background:"rgba(46,154,46,0.07)",pointerEvents:"none",zIndex:6}}/>
+                {/* + sign เฉพาะช่องว่าง */}
+                {!bookings.find(b=>
+                  b.roomId===rooms[hoverCell.roomI]?.id &&
+                  ymd(dateFromDI(hoverCell.dayI))>=b.checkIn &&
+                  ymd(dateFromDI(hoverCell.dayI))<b.checkOut
+                ) && (
+                  <div style={{
+                    position:"absolute",
+                    left:hoverCell.dayI*CW + CW/2 - 11,
+                    top:HDR + hoverCell.roomI*RH + RH/2 - 11,
+                    width:22,height:22,borderRadius:"50%",
+                    background:"#2E9A2E",color:"#fff",
+                    display:"flex",alignItems:"center",justifyContent:"center",
+                    fontSize:18,fontWeight:700,
+                    pointerEvents:"none",zIndex:9,
+                    boxShadow:"0 2px 6px rgba(0,0,0,0.2)",
+                  }}>+</div>
+                )}
+              </>)}
 
               {/* ── BOOKING BARS ── */}
               {rooms.flatMap((room,ri)=>{
@@ -532,7 +863,9 @@ export default function App() {
                   </div>
                   <div style={{display:"flex",gap:5}}>
                     <button onClick={saveSelected} style={{background:"#2E9A2E",color:"#fff",border:"none",borderRadius:3,padding:"0 16px",height:32,cursor:"pointer",fontWeight:700,fontSize:13}}>💾 Save</button>
-                    <button onClick={()=>deleteBooking(selected.id)} style={{width:32,height:32,border:"1px solid #eee",background:"#fff",borderRadius:3,cursor:"pointer",color:"#e53935"}}>🗑</button>
+                    {authUser?.role==="admin" && (
+                      <button onClick={()=>deleteBooking(selected.id)} title="ลบ (admin)" style={{width:32,height:32,border:"1px solid #eee",background:"#fff",borderRadius:3,cursor:"pointer",color:"#e53935"}}>🗑</button>
+                    )}
                     <button onClick={()=>setSelected(null)} style={{width:32,height:32,border:"1px solid #eee",background:"#fff",borderRadius:3,cursor:"pointer",fontSize:17,color:"#888"}}>✕</button>
                   </div>
                 </div>
@@ -550,18 +883,18 @@ export default function App() {
                     <div>
                       <div style={ST}>Term</div>
                       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:14}}>
-                        {[["From",selected.checkIn],["To",selected.checkOut]].map(([l,v])=>(
+                        {[["From","checkIn"],["To","checkOut"]].map(([l,k])=>(
                           <div key={l}>
                             <div style={FL}>{l}</div>
-                            <input type="date" value={v||""} readOnly style={{width:"100%",padding:"7px 6px",border:"1px solid #d0d0d0",borderRadius:3,fontSize:12,outline:"none",background:"#fafafa"}}/>
+                            <input type="date" value={selected[k]||""} onChange={e=>setSelected(p=>({...p,[k]:e.target.value}))} style={{width:"100%",padding:"7px 6px",border:"1px solid #d0d0d0",borderRadius:3,fontSize:12,outline:"none"}}/>
                           </div>
                         ))}
                       </div>
                       <div style={FL}>Number of nights</div>
                       <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden",marginBottom:16}}>
-                        <button style={SB}>−</button>
+                        <button onClick={()=>{if(nights>1&&selected.checkOut){const d=new Date(selected.checkOut);d.setDate(d.getDate()-1);setSelected(p=>({...p,checkOut:ymd(d)}));}}} style={SB}>−</button>
                         <span style={{flex:1,textAlign:"center",fontSize:14,display:"flex",alignItems:"center",justifyContent:"center"}}>{nights}</span>
-                        <button style={{...SB,borderRight:"none",borderLeft:"1px solid #e0e0e0"}}>+</button>
+                        <button onClick={()=>{if(selected.checkOut){const d=new Date(selected.checkOut);d.setDate(d.getDate()+1);setSelected(p=>({...p,checkOut:ymd(d)}));}}} style={{...SB,borderRight:"none",borderLeft:"1px solid #e0e0e0"}}>+</button>
                       </div>
                       <div style={ST}>Booking status</div>
                       {BSTATUS.map(s=>(
@@ -575,36 +908,49 @@ export default function App() {
                       ))}
                       <div style={{...ST,marginTop:16}}>Number of guests</div>
                       <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:14}}>
-                        {[["Adults",selected.guests],["Children",0]].map(([l,v])=>(
-                          <div key={l}>
-                            <div style={FL}>{l}</div>
-                            <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden"}}>
-                              <button style={SB}>−</button>
-                              <span style={{flex:1,textAlign:"center",fontSize:13,display:"flex",alignItems:"center",justifyContent:"center"}}>{v}</span>
-                              <button style={{...SB,borderRight:"none",borderLeft:"1px solid #e0e0e0"}}>+</button>
-                            </div>
+                        <div>
+                          <div style={FL}>Adults</div>
+                          <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden"}}>
+                            <button onClick={()=>setSelected(p=>({...p,guests:Math.max(1,(parseInt(p.guests)||1)-1)}))} style={SB}>−</button>
+                            <span style={{flex:1,textAlign:"center",fontSize:13,display:"flex",alignItems:"center",justifyContent:"center"}}>{selected.guests||1}</span>
+                            <button onClick={()=>setSelected(p=>({...p,guests:(parseInt(p.guests)||1)+1}))} style={{...SB,borderRight:"none",borderLeft:"1px solid #e0e0e0"}}>+</button>
                           </div>
-                        ))}
+                        </div>
+                        <div>
+                          <div style={FL}>Children</div>
+                          <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden"}}>
+                            <button style={SB}>−</button>
+                            <span style={{flex:1,textAlign:"center",fontSize:13,display:"flex",alignItems:"center",justifyContent:"center"}}>0</span>
+                            <button style={{...SB,borderRight:"none",borderLeft:"1px solid #e0e0e0"}}>+</button>
+                          </div>
+                        </div>
                       </div>
                       <div style={ST}>Room</div>
                       <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden"}}>
                         <span style={{padding:"0 8px",display:"flex",alignItems:"center",fontSize:15}}>🛏</span>
-                        <select defaultValue={selected.roomId} style={{flex:1,padding:"8px 4px",border:"none",outline:"none",fontSize:13,background:"transparent"}}>
+                        <select value={selected.roomId||""} onChange={e=>setSelected(p=>({...p,roomId:parseInt(e.target.value)}))} style={{flex:1,padding:"8px 4px",border:"none",outline:"none",fontSize:13,background:"transparent"}}>
                           {rooms.map(r=><option key={r.id} value={r.id}>{r.name}</option>)}
                         </select>
                       </div>
                     </div>
                     <div>
                       <div style={ST}>Price</div>
-                      {[["Final price",selected.total],["Price per day",room?.price_per_night],["Down payment",""],["Payment on place",""],["Deposit",""],["Local tax",""]].map(([l,v])=>(
+                      {[["Final price","total"],["Down payment","depositAmount"]].map(([l,k])=>(
                         <div key={l} style={{marginBottom:12}}>
                           <div style={FL}>{l}</div>
                           <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden"}}>
-                            <input type="number" defaultValue={v||""} placeholder="0.00" style={{flex:1,padding:"7px 8px",border:"none",outline:"none",fontSize:13,textAlign:"right"}}/>
+                            <input type="number" value={selected[k]??""} onChange={e=>setSelected(p=>({...p,[k]:e.target.value}))} placeholder="0.00" style={{flex:1,padding:"7px 8px",border:"none",outline:"none",fontSize:13,textAlign:"right"}}/>
                             <span style={{padding:"0 8px",fontSize:12,color:"#888",borderLeft:"1px solid #e0e0e0",display:"flex",alignItems:"center"}}>THB</span>
                           </div>
                         </div>
                       ))}
+                      <div style={{marginBottom:12}}>
+                        <div style={FL}>Price per day (room)</div>
+                        <div style={{display:"flex",border:"1px solid #e8e8e8",borderRadius:3,overflow:"hidden",background:"#fafafa"}}>
+                          <input type="number" value={room?.price_per_night||""} readOnly style={{flex:1,padding:"7px 8px",border:"none",outline:"none",fontSize:13,textAlign:"right",background:"transparent",color:"#888"}}/>
+                          <span style={{padding:"0 8px",fontSize:12,color:"#888",borderLeft:"1px solid #e8e8e8",display:"flex",alignItems:"center"}}>THB</span>
+                        </div>
+                      </div>
                     </div>
                     <div>
                       <div style={{display:"flex",justifyContent:"space-between",marginBottom:12}}>
@@ -620,16 +966,16 @@ export default function App() {
                     <div>
                       <div style={ST}>Main guest</div>
                       <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden",marginBottom:16}}>
-                        <input defaultValue={selected.guestName} style={{flex:1,padding:"8px 10px",border:"none",outline:"none",fontSize:13}}/>
+                        <input value={selected.guestName||""} onChange={e=>setSelected(p=>({...p,guestName:e.target.value}))} style={{flex:1,padding:"8px 10px",border:"none",outline:"none",fontSize:13}}/>
                       </div>
                       <div style={FL}>Phone</div>
                       <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden",marginBottom:16}}>
-                        <input defaultValue={selected.phone} style={{flex:1,padding:"8px 10px",border:"none",outline:"none",fontSize:13}}/>
+                        <input value={selected.phone||""} onChange={e=>setSelected(p=>({...p,phone:e.target.value}))} style={{flex:1,padding:"8px 10px",border:"none",outline:"none",fontSize:13}}/>
                         <button style={IFB}>📞</button><button style={IFB}>💬</button>
                       </div>
                       <div style={FL}>Email</div>
                       <div style={{display:"flex",border:"1px solid #d0d0d0",borderRadius:3,overflow:"hidden"}}>
-                        <input style={{flex:1,padding:"8px 10px",border:"none",outline:"none",fontSize:13}}/>
+                        <input value={selected.email||""} onChange={e=>setSelected(p=>({...p,email:e.target.value}))} style={{flex:1,padding:"8px 10px",border:"none",outline:"none",fontSize:13}}/>
                         <button style={IFB}>✉️</button>
                       </div>
                     </div>
@@ -643,7 +989,7 @@ export default function App() {
                   <div style={{maxWidth:380}}>
                     <div style={ST}>Other</div>
                     <div style={FL}>Notes</div>
-                    <textarea rows={4} style={{width:"100%",padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:3,fontSize:13,outline:"none",resize:"vertical",boxSizing:"border-box",marginBottom:14,fontFamily:"inherit"}}/>
+                    <textarea rows={4} value={selected.notes||""} onChange={e=>setSelected(p=>({...p,notes:e.target.value}))} style={{width:"100%",padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:3,fontSize:13,outline:"none",resize:"vertical",boxSizing:"border-box",marginBottom:14,fontFamily:"inherit"}}/>
                     <div style={FL}>Registration</div>
                     <select style={{width:"100%",padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:3,fontSize:13,outline:"none",marginBottom:14}}>
                       <option>Lack</option><option>Full</option>
@@ -835,6 +1181,166 @@ export default function App() {
                     <div style={{color:"#ccc",textAlign:"center",marginTop:60,fontSize:13}}>No invoices yet</div>
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ══ MODAL: USER MANAGEMENT (admin) ════════════════════════ */}
+      {userModal && (
+        <div style={OV} onClick={()=>setUserModal(false)}>
+          <div style={{background:"#fff",borderRadius:8,width:"90vw",maxWidth:680,maxHeight:"88vh",overflowY:"auto",boxShadow:"0 8px 40px rgba(0,0,0,0.22)",display:"flex",flexDirection:"column"}} onClick={e=>e.stopPropagation()}>
+            {/* Header */}
+            <div style={{padding:"16px 22px",borderBottom:"1px solid #e8e8e8",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+              <div style={{fontWeight:700,fontSize:17}}>👥 จัดการผู้ใช้</div>
+              <button onClick={()=>setUserModal(false)} style={{width:32,height:32,border:"1px solid #eee",background:"#fff",borderRadius:4,cursor:"pointer",fontSize:17,color:"#888"}}>✕</button>
+            </div>
+
+            <div style={{padding:"18px 22px"}}>
+              {/* ── ฟอร์มเพิ่ม/แก้ไขผู้ใช้ ── */}
+              <div style={{background:editId?"#f0f7f0":"#f8f8f8",borderRadius:8,padding:"14px 16px",marginBottom:18,border:editId?"1px solid #c8e6c9":"1px solid transparent"}}>
+                <div style={{fontSize:13,fontWeight:700,color:"#444",marginBottom:10}}>
+                  {editId ? `✏️ แก้ไขผู้ใช้: ${userForm.name}` : "+ เพิ่มผู้ใช้ใหม่"}
+                </div>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:10}}>
+                  <input value={userForm.name} onChange={e=>setUserForm(p=>({...p,name:e.target.value}))} placeholder="ชื่อ"
+                    style={{padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none"}}/>
+                  <input value={userForm.email} onChange={e=>setUserForm(p=>({...p,email:e.target.value}))} placeholder="อีเมล" type="email"
+                    style={{padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none"}}/>
+                  <input value={userForm.password} onChange={e=>setUserForm(p=>({...p,password:e.target.value}))} placeholder={editId?"รหัสใหม่ (เว้นว่าง = ไม่เปลี่ยน)":"รหัสผ่าน (≥8 ตัว)"} type="password"
+                    style={{padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none"}}/>
+                  <select value={userForm.role} onChange={e=>setUserForm(p=>({...p,role:e.target.value}))}
+                    style={{padding:"8px 10px",border:"1px solid #d0d0d0",borderRadius:5,fontSize:13,outline:"none",background:"#fff"}}>
+                    <option value="staff">Staff</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                </div>
+                {userErr && <div style={{color:"#c0392b",fontSize:12,marginBottom:8,whiteSpace:"pre-line"}}>{userErr}</div>}
+                <div style={{display:"flex",gap:8}}>
+                  <button onClick={editId?updateUser:createUser} disabled={userBusy}
+                    style={{background:userBusy?"#9bbf9b":"#2E9A2E",color:"#fff",border:"none",borderRadius:5,padding:"8px 18px",cursor:userBusy?"default":"pointer",fontSize:13,fontWeight:700}}>
+                    {userBusy?"กำลังบันทึก...":(editId?"💾 บันทึก":"สร้างผู้ใช้")}
+                  </button>
+                  {editId && (
+                    <button onClick={resetUserForm} disabled={userBusy}
+                      style={{background:"#fff",color:"#666",border:"1px solid #ccc",borderRadius:5,padding:"8px 18px",cursor:"pointer",fontSize:13,fontWeight:600}}>
+                      ยกเลิก
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* ── ตารางผู้ใช้ ── */}
+              <table style={{width:"100%",borderCollapse:"collapse"}}>
+                <thead>
+                  <tr style={{borderBottom:"2px solid #eee"}}>
+                    {["ชื่อ","อีเมล","Role",""].map((h,i)=>(
+                      <th key={i} style={{textAlign:"left",padding:"8px 6px",fontSize:11,color:"#999",fontWeight:600}}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {users.map(u=>(
+                    <tr key={u.id} style={{borderBottom:"1px solid #f0f0f0"}}>
+                      <td style={{padding:"10px 6px",fontSize:13,fontWeight:600}}>{u.name}{u.id===authUser.id&&<span style={{color:"#999",fontWeight:400}}> (คุณ)</span>}</td>
+                      <td style={{padding:"10px 6px",fontSize:13,color:"#666"}}>{u.email}</td>
+                      <td style={{padding:"10px 6px"}}>
+                        <span style={{background:u.role==="admin"?"#e8f5e9":"#f0f0f0",color:u.role==="admin"?"#2E9A2E":"#777",padding:"2px 10px",borderRadius:10,fontSize:11,fontWeight:600}}>
+                          {u.role==="admin"?"👑 Admin":"Staff"}
+                        </span>
+                      </td>
+                      <td style={{padding:"10px 6px",textAlign:"right",whiteSpace:"nowrap"}}>
+                        <button onClick={()=>startEdit(u)} title="แก้ไข"
+                          style={{width:28,height:28,border:"1px solid #eee",background:"#fff",borderRadius:4,cursor:"pointer",color:"#2E9A2E",marginRight:4}}>✏️</button>
+                        {u.id!==authUser.id && (
+                          <button onClick={()=>deleteUser(u.id,u.name)} title="ลบ"
+                            style={{width:28,height:28,border:"1px solid #eee",background:"#fff",borderRadius:4,cursor:"pointer",color:"#e53935"}}>🗑</button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ══ FAB: ปุ่ม + เพิ่ม booking (ลอยขวาล่าง) ══════════════════════ */}
+      {view==="calendar" && (
+        <button onClick={()=>{setForm({roomId:rooms[0]?.id||1,checkIn:todayStr,checkOut:ymd(addDays(today,1)),guestName:"",phone:"",guests:1,status:"confirmed"});setAddModal(true);}}
+          title="เพิ่มการจอง"
+          style={{position:"fixed",bottom:24,right:24,width:56,height:56,borderRadius:"50%",background:"#2E9A2E",color:"#fff",border:"none",fontSize:30,fontWeight:300,lineHeight:1,boxShadow:"0 6px 16px rgba(46,154,46,0.4)",cursor:"pointer",zIndex:50,display:"flex",alignItems:"center",justifyContent:"center"}}>+</button>
+      )}
+
+      {/* ══ MODAL: DATE PICKER ════════════════════════════════════ */}
+      {datePickerOpen && (() => {
+        const ymOf = new Date(pickerYM.y, pickerYM.m, 1);
+        const firstDow = ymOf.getDay(); // 0=Sun
+        const daysInMo = new Date(pickerYM.y, pickerYM.m+1, 0).getDate();
+        const pickerYmd = ymd(pickerDate);
+        const DAYNAMES = ["SUN","MON","TUE","WED","THU","FRI","SAT"];
+        const MONTHS_FULL = ["JANUARY","FEBRUARY","MARCH","APRIL","MAY","JUNE","JULY","AUGUST","SEPTEMBER","OCTOBER","NOVEMBER","DECEMBER"];
+        const cells = [];
+        for (let i=0;i<firstDow;i++) cells.push(null);
+        for (let d=1;d<=daysInMo;d++) cells.push(d);
+        const prevMo = () => setPickerYM(p => p.m===0 ? {y:p.y-1,m:11} : {y:p.y,m:p.m-1});
+        const nextMo = () => setPickerYM(p => p.m===11 ? {y:p.y+1,m:0} : {y:p.y,m:p.m+1});
+        return (
+          <div style={OV} onClick={()=>setDatePickerOpen(false)}>
+            <div style={{background:"#fff",borderRadius:8,width:340,maxWidth:"92vw",overflow:"hidden",boxShadow:"0 8px 40px rgba(0,0,0,0.25)"}} onClick={e=>e.stopPropagation()}>
+              {/* ── Header สีเขียวเข้ม ── */}
+              <div style={{background:"#2E9A2E",color:"#fff",padding:"24px 20px 28px",textAlign:"center"}}>
+                <div style={{fontSize:13,fontWeight:600,letterSpacing:1,opacity:0.9}}>{DAYNAMES[pickerDate.getDay()]+"DAY"}</div>
+                <div style={{fontSize:28,fontWeight:700,marginTop:14,letterSpacing:2}}>{MONTHS_FULL[pickerDate.getMonth()]}</div>
+                <div style={{fontSize:88,fontWeight:700,lineHeight:1,margin:"4px 0"}}>{pickerDate.getDate()}</div>
+                <div style={{fontSize:22,fontWeight:300,opacity:0.85}}>{pickerDate.getFullYear()}</div>
+              </div>
+
+              {/* ── Month navigation ── */}
+              <div style={{padding:"14px 18px 6px",display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+                <button onClick={prevMo} style={{width:32,height:32,border:"none",background:"none",fontSize:18,cursor:"pointer",color:"#666"}}>‹</button>
+                <div style={{fontSize:14,fontWeight:600,color:"#666"}}>
+                  {MONTH_SHORT[pickerYM.m]} {pickerYM.y}
+                </div>
+                <button onClick={nextMo} style={{width:32,height:32,border:"none",background:"none",fontSize:18,cursor:"pointer",color:"#666"}}>›</button>
+              </div>
+
+              {/* ── Day names ── */}
+              <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",padding:"4px 12px"}}>
+                {DAYNAMES.map(d=>(
+                  <div key={d} style={{textAlign:"center",fontSize:11,color:"#999",fontWeight:600,padding:"6px 0"}}>{d}</div>
+                ))}
+              </div>
+
+              {/* ── Day grid ── */}
+              <div style={{display:"grid",gridTemplateColumns:"repeat(7,1fr)",padding:"0 12px 12px"}}>
+                {cells.map((d,i)=>{
+                  if (d===null) return <div key={i}/>;
+                  const cellDate = new Date(pickerYM.y, pickerYM.m, d);
+                  const cellYmd = ymd(cellDate);
+                  const isSel = cellYmd === pickerYmd;
+                  const isToday = cellYmd === todayStr;
+                  return (
+                    <button key={i} onClick={()=>setPickerDate(cellDate)}
+                      style={{
+                        height:38,border:"none",borderRadius:"50%",cursor:"pointer",fontSize:14,
+                        fontWeight:isSel?700:400,
+                        background:isSel?"#2E9A2E":"transparent",
+                        color:isSel?"#fff":(isToday?"#2E9A2E":"#333"),
+                        margin:2,
+                      }}>{d}</button>
+                  );
+                })}
+              </div>
+
+              {/* ── CANCEL / OK ── */}
+              <div style={{borderTop:"1px solid #eee",padding:"10px 18px",display:"flex",justifyContent:"flex-end",gap:8}}>
+                <button onClick={()=>setDatePickerOpen(false)}
+                  style={{padding:"8px 18px",border:"none",background:"none",color:"#2E9A2E",fontSize:13,fontWeight:700,cursor:"pointer",borderRadius:4}}>CANCEL</button>
+                <button onClick={()=>jumpToDate(pickerDate)}
+                  style={{padding:"8px 22px",border:"none",background:"none",color:"#2E9A2E",fontSize:13,fontWeight:700,cursor:"pointer",borderRadius:4}}>OK</button>
               </div>
             </div>
           </div>

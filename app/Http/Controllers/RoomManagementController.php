@@ -4,13 +4,34 @@ namespace App\Http\Controllers;
 
 use App\Models\Room;
 use Illuminate\Http\Request;
+use Illuminate\Routing\Controllers\HasMiddleware;
+use Illuminate\Routing\Controllers\Middleware;
 
-class RoomManagementController extends Controller
+class RoomManagementController extends Controller implements HasMiddleware
 {
+    /**
+     * ป้องกัน create/store/edit/update/destroy ให้เฉพาะ admin
+     * (index ดูได้ทั้ง admin + staff)
+     */
+    public static function middleware(): array
+    {
+        return [
+            new Middleware(function ($request, $next) {
+                if (!auth()->check() || auth()->user()->role !== 'admin') {
+                    abort(403, 'เฉพาะ Admin เท่านั้นที่แก้ไขห้องได้');
+                }
+                return $next($request);
+            }, only: ['create', 'store', 'edit', 'update', 'destroy']),
+        ];
+    }
+
     // รายการห้องทั้งหมด
     public function index()
     {
-        $rooms = Room::where('is_active', true)->orderBy('name')->get();
+        $rooms = Room::where('is_active', true)
+            ->orderBy('sort_order')
+            ->orderBy('name')
+            ->get();
         return view('rooms.index', compact('rooms'));
     }
 
@@ -32,8 +53,9 @@ class RoomManagementController extends Controller
             'amenities'       => 'nullable|array',
         ]);
 
-        $data['amenities'] = $request->amenities ?? [];
+        $data['amenities']  = $request->amenities ?? [];
         $data['is_active']  = true;
+        $data['sort_order'] = (int) (Room::max('sort_order') ?? 0) + 10;
 
         Room::create($data);
         return redirect()->route('rooms.index')->with('success', 'เพิ่มห้องสำเร็จ');
@@ -63,7 +85,7 @@ class RoomManagementController extends Controller
         return redirect()->route('rooms.index')->with('success', 'แก้ไขห้องสำเร็จ');
     }
 
-    // ลบห้อง (soft delete)
+    // ลบห้อง (soft delete: ตั้ง is_active = false)
     public function destroy(Room $room)
     {
         $room->update(['is_active' => false]);
